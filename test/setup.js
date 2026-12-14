@@ -45,3 +45,9 @@ setModule(path.join(root, 'core', 'ntp.js'), {
         now        : () => new Date()
     }
 });
+
+// a wallet payment's rounds are kept in logs/consensus.log under the data
+// folder (core/wallet/consensus-log.js): the tests keep theirs in a folder of
+// their own, never in the checkout
+const consensusLogFolder = require('fs').mkdtempSync(path.join(require('os').tmpdir(), 'millix-test-consensus-log-'));
+require(path.join(root, 'core', 'wallet', 'consensus-log.js')).default.folder = () => consensusLogFolder;
