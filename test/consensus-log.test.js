@@ -12,6 +12,7 @@ import database from '../database/database';
 import network from '../net/network';
 import peer from '../net/peer';
 import walletSync from '../core/wallet/wallet-sync';
+import cache from '../core/cache';
 
 const NOW = 1_800_000_000_000;
 
@@ -285,3 +286,51 @@ test('one failed try of one payment (three rounds, then set aside) is five lines
     lines.forEach(line => assert.ok(!line.includes('\n')));
     t.diagnostic(`bytes for one failed try: ${fs.statSync(path.join(folder, 'consensus.log')).size}`);
 });
+
+// each path that frees a set-aside payment, run on a consensus holding one wallet payment set aside
+const FREEING = {
+    'its wait is over'                                                 : async(consensus, t, clock) => {
+        clock.now = NOW + 61 * 1000;
+        consensus._getPendingTransactionExclusions();
+    },
+    'removed from the set-aside list (removeFromRejectedTransactions)' : async consensus => consensus.removeFromRejectedTransactions('payment'),
+    'the set-aside list was reset (resetTransactionValidationRejected)': async consensus => consensus.resetTransactionValidationRejected(),
+    'the consensus was restarted (clearState)'                         : async consensus => consensus.clearState(),
+    'the wallet had nothing else pending and its outputs are unstable and unspent (update rejected transaction using output status)': async(consensus, t) => {
+        cache.removeCacheItem('wallet-consensus', 'update_transaction_rejected');
+        const repository = {
+            getWalletUnstableTransactions: async() => [],
+            listTransactionOutput        : async() => [{transaction_id: 'payment'}],
+            findUnstableTransaction      : async() => []
+        };
+        t.mock.method(consensus, '_readPendingTransactionShards', async readShard => readShard(repository));
+        await consensus._selectPendingTransaction(consensus._validationReservations);
+    },
+    'its invalidation could not be saved, asked again after 60 s'      : async(consensus, t) => {
+        t.mock.timers.enable({apis: ['setTimeout']});
+        t.mock.method(database, 'applyShards', async() => ['shard_zero']);   // the invalidation fails on a shard
+        await consensus._invalidateLoadedTransaction({transaction_id: 'payment', transaction_input_list: [], transaction_output_list: []}, 'source')
+                       .catch(() => undefined);
+        t.mock.timers.tick(60 * 1000);
+    }
+};
+
+for (const [path, free] of Object.entries(FREEING)) {
+    test(`a set-aside wallet payment let back by "${path}" writes its line once`, async t => {
+        const folder             = folderOf();
+        const {consensus, clock} = setUp(t, folder);
+        lastRound(consensus, 'payment', true);
+        consensus._setAside('payment', 60 * 1000);
+        delete consensus._consensusRoundState.payment;   // the round is over
+        lastRound(consensus, 'other', false);
+        consensus._setAside('other', 60 * 1000);          // someone else's: never written
+
+        await free(consensus, t, clock);
+        consensus.removeFromRejectedTransactions('payment');   // freed again: nothing more
+        await consensusLog.writing;
+
+        const letBack = linesIn(folder).filter(line => line.includes('let back'));
+        assert.equal(letBack.length, 1);
+        assert.ok(letBack[0].endsWith(`set aside payment let back: ${path}`), letBack[0]);
+    });
+}

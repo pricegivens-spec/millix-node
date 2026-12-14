@@ -28,6 +28,8 @@ export class WalletTransactionConsensus {
         for (const consensusData of Object.values(this._consensusRoundState || {})) {
             consensusData.resolve?.();
         }
+        // the watchdog's restart of the consensus clears the set-aside list too
+        this._letBackAll('the consensus was restarted (clearState)');
 
         this._transactionValidationState            = {
             /*[ws.nodeID]: {
@@ -107,10 +109,29 @@ export class WalletTransactionConsensus {
 
     removeFromRejectedTransactions(transactionID) {
         this._transactionValidationRejected.delete(transactionID);
+        this._letBack(transactionID, 'removed from the set-aside list (removeFromRejectedTransactions)');
     }
 
     resetTransactionValidationRejected() {
         this._transactionValidationRejected = new Set();
+        this._letBackAll('the set-aside list was reset (resetTransactionValidationRejected)');
+    }
+
+    /**
+     * a wallet payment set aside leaves the set-aside list: one line naming the
+     * path that let it back. A payment that was not set aside writes nothing
+     */
+    _letBack(transactionID, path) {
+        if (this._walletSetAside?.delete(transactionID)) {
+            this._tell(transactionID, true, '[wallet-transaction-consensus-status] set aside', transactionID, `let back: ${path}`);
+        }
+    }
+
+    // a reset that clears the set-aside list: one line for each wallet payment it frees
+    _letBackAll(path) {
+        for (const transactionID of [...this._walletSetAside || []]) {
+            this._letBack(transactionID, path);
+        }
     }
 
     /**
@@ -1446,6 +1467,7 @@ export class WalletTransactionConsensus {
                     if (this._transactionValidationRejected === rejectedTransactions &&
                         retryValidation[transactionID] === retryAt) {
                         rejectedTransactions.delete(transactionID);
+                        this._letBack(transactionID, 'its invalidation could not be saved, asked again after 60 s');
                     }
                 }, Math.max(0, retryAt - Date.now()));
             }
@@ -1618,9 +1640,7 @@ export class WalletTransactionConsensus {
             const retryAt = this._transactionRetryValidation[transactionID];
             if (retryAt !== undefined && retryAt <= now) {
                 this._transactionValidationRejected.delete(transactionID);
-                if (this._walletSetAside.delete(transactionID)) {
-                    this._tell(transactionID, true, '[wallet-transaction-consensus-status] set aside', transactionID, 'let back: its wait is over');
-                }
+                this._letBack(transactionID, 'its wait is over');
             }
         }
         const excluded = new Set([...this._transactionValidationRejected, ...Object.keys(this._consensusRoundState)]);
@@ -1702,6 +1722,7 @@ export class WalletTransactionConsensus {
             for (const {transaction_id} of unstableOutputs) {
                 if (this._transactionValidationRejected.delete(transaction_id)) {
                     rejectionCleared = true;
+                    this._letBack(transaction_id, 'the wallet had nothing else pending and its outputs are unstable and unspent (update rejected transaction using output status)');
                 }
             }
             if (rejectionCleared) {
