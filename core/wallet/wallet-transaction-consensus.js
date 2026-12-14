@@ -151,6 +151,39 @@ export class WalletTransactionConsensus {
         return !!this._consensusRoundState?.[transactionID]?.is_wallet_transaction;
     }
 
+    /**
+     * this node rules a transaction invalid or double spent, any transaction:
+     * one line with the path that ruled it and, where the path has them, the
+     * round counters. A node that hears two-thirds invalid in every round
+     * rules the transaction invalid itself, so a ruling spreads; these lines
+     * keep where each node's ruling came from
+     */
+    _ruled(transactionID, ruling, consensusData) {
+        const counters = consensusData && `; valid ${consensusData.consensus_round_validation_count}, invalid ${consensusData.consensus_round_invalid_count}, ` +
+                                          `double spend ${consensusData.consensus_round_double_spend_count}, not found ${consensusData.consensus_round_not_found_count}; ` +
+                                          `rounds run ${consensusData.consensus_round_count + 1}`;
+        this._say(true, '[wallet-transaction-consensus-ruling]', transactionID, ruling + (counters || ''));
+    }
+
+    /**
+     * this node answered a peer's ask with anything but valid, any
+     * transaction: one line with the peer, the cause and the message, once
+     * per transaction and cause for as long as the node runs (a payment asked
+     * about every few minutes is one line). Kept apart from clearState, which
+     * the watchdog runs on a restart of the consensus
+     */
+    _answered(transactionID, node, nodeID, error) {
+        const cause = error?.cause ?? String(error);
+        const key   = `${transactionID} ${cause}`;
+        this._answersKept ??= new Set();
+        if (this._answersKept.has(key)) {
+            return;
+        }
+        this._answersKept.add(key);
+        this._say(true, '[wallet-transaction-consensus-oracle] answered', transactionID, 'not valid to', `${node} (${nodeID}):`, cause,
+            'fail', error?.transaction_id_fail ?? '-', error?.message ?? '');
+    }
+
     _getValidInputOnDoubleSpend(doubleSpendTransactionID, targetTransactionId, inputs, nodeID, transactionVisitedSet, doubleSpendSet, proxyTimeStart, proxyTimeLimit, startTime) {
         return new Promise(resolve => {
             let responseType = 'transaction_double_spend';
@@ -617,6 +650,7 @@ export class WalletTransactionConsensus {
                 }
 
                 if (ws) {
+                    this._answered(transactionID, node, nodeID, err);
                     const validationResult = {
                         ...err,
                         transaction_id: transactionID,
@@ -712,6 +746,7 @@ export class WalletTransactionConsensus {
                                               return transactionRepository.invalidateTransaction(transactionID)
                                                                           .then(() => transactionRepository.clearTransactionObjectCache(transactionID));
                                           }).then(() => {
+                                              this._ruled(transactionID, `ruled invalid by its own check before a round: ${invalidTransactionError}`);
                                               wallet._checkIfWalletUpdate(new Set(_.map(transaction?.transaction_output_list || [], o => o.address_key_identifier)));
                                               wallet.notifyTransactionChanged([transaction], 'transaction_validation:invalid');
                                           }).then(() => Promise.reject());
@@ -1132,6 +1167,7 @@ export class WalletTransactionConsensus {
                                                         .then(transaction => this.resetInputsSpentByTransaction(transaction).then(() => this.resetValidTransactionSpendingFromInvalidTransaction(transaction)))
                                                         .then(() => transactionRepository.clearTransactionObjectCache(transactionID));
                         }).then(() => {
+                            this._ruled(transactionID, 'ruled invalid: every round of its consensus was invalid', consensusData);
                             wallet._checkIfWalletUpdate(new Set(_.map(transaction?.transaction_output_list || [], o => o.address_key_identifier)));
                             wallet.notifyTransactionChanged([transaction], 'transaction_validation:invalid');
                         }).then(() => consensusData.resolve && consensusData.resolve()).catch(() => consensusData.resolve && consensusData.resolve());
@@ -1245,6 +1281,7 @@ export class WalletTransactionConsensus {
             throw new Error(`no stored copy of double-spend transaction ${transactionID}`);
         }
 
+        this._ruled(transactionID, 'ruled double spent: its rounds were double spend', this._consensusRoundState?.[transactionID]);
         await this.resetInputsSpentByTransaction(transaction);
         await this.resetValidTransactionSpendingFromDoubleSpendTransaction(transaction);
         wallet._checkIfWalletUpdate(new Set(_.map(transaction.transaction_output_list, output => output.address_key_identifier)));
@@ -1370,6 +1407,9 @@ export class WalletTransactionConsensus {
             throw new Error(`could not persist transaction invalidation on shards: ${failedShards.join(', ')}`);
         }
 
+        this._ruled(transactionID, invalidSourceTransactionID !== undefined
+                                   ? `ruled invalid: it spends an output of ${invalidSourceTransactionID}, which this node holds invalid`
+                                   : 'ruled invalid on request (invalidate transaction api)');
         await this.resetInputsSpentByTransaction(transaction, invalidSourceTransactionID);
         await this.resetValidTransactionSpendingFromInvalidTransaction(transaction);
         if (this._consensusRoundState) {
@@ -1661,6 +1701,7 @@ export class WalletTransactionConsensus {
                 await database.applyShards(shardID => {
                     return database.getRepository('transaction', shardID).invalidateTransaction(pendingTransaction.transaction_id);
                 });
+                this._ruled(pendingTransaction.transaction_id, 'ruled invalid when picked: the wallet cannot process some of its outputs');
                 return;
             }
         }
