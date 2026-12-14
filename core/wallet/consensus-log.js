@@ -4,14 +4,14 @@ import util from 'util';
 import config from '../config/config';
 
 /*
- * keeps what the consensus says about this wallet's own payments: each line
- * the consensus prints about one of them (wallet-transaction-consensus.js,
- * _say) is also appended here, with its time, to logs/consensus.log under the
- * node's data folder. console.log drops every line unless the node runs with
- * --debug, and Tangled starts it without, so nothing else keeps why a payment
- * is still pending. Only the wallet's own payments are written, so the file
- * stays small. Writes are queued in order and never wait a round: a write
- * that fails is dropped and never reaches the consensus.
+ * keeps the consensus's trouble: the lines wallet-transaction-consensus.js
+ * keeps (_say) are also appended here, each one line with its time, to
+ * logs/consensus.log under the node's data folder: a wallet payment's rounds
+ * that end not valid and its outcomes, and this node's non-valid answers and
+ * rulings. console.log drops every line unless the node runs with --debug,
+ * and Tangled starts it without, so nothing else keeps why a payment is still
+ * pending. Writes are queued in order and never wait a round: a write that
+ * fails is dropped and never reaches the consensus.
  */
 export class ConsensusLog {
     constructor(folder = () => path.join(config.DATABASE_CONNECTION.FOLDER, 'logs')) {
@@ -22,7 +22,8 @@ export class ConsensusLog {
 
     write(...parts) {
         try {
-            const line   = `${new Date().toISOString()} ${util.format(...parts)}\n`;
+            // every entry one line: an object or an error printed across lines is folded onto it
+            const line   = `${new Date().toISOString()} ${util.format(...parts).replace(/\s*\n\s*/g, ' ')}\n`;
             this.writing = this.writing.then(() => this._append(line)).catch(() => undefined);
         }
         catch {

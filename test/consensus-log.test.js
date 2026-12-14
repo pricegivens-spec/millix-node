@@ -11,6 +11,7 @@ import wallet from '../core/wallet/wallet';
 import database from '../database/database';
 import network from '../net/network';
 import peer from '../net/peer';
+import walletSync from '../core/wallet/wallet-sync';
 
 const NOW = 1_800_000_000_000;
 
@@ -188,4 +189,99 @@ test('a ruling on request writes its line with its path', async t => {
     const lines = linesIn(folder);
     assert.equal(lines.length, 1);
     assert.match(lines[0], /\[wallet-transaction-consensus-ruling\] asked ruled invalid on request \(invalidate transaction api\)$/);
+});
+
+// a wallet payment's round, each peer's answer fed in as processTransactionValidationResponse gets it
+function walletRound(t, consensus, overrides = {}) {
+    t.mock.method(consensus, '_isConsensusPeerAllowed', () => true);
+    const round = lastRound(consensus, 'payment', true);
+    Object.assign(round, {
+        consensus_round_count   : 0,
+        consensus_round_response: [{}],
+        transaction             : {transaction_id: 'payment', transaction_input_list: [], transaction_output_list: []},
+        requestPeerValidation   : () => {}
+    }, overrides);
+    return round;
+}
+
+function answers(consensus, round, list) {
+    const responses = round.consensus_round_response[round.consensus_round_count];
+    list.forEach((answer, index) => responses[`peer-${index}`] = {timestamp: NOW});
+    list.forEach((answer, index) => consensus.processTransactionValidationResponse({transaction_id: 'payment', ...answer}, {nodeID: `peer-${index}`}));
+}
+
+const valid   = {valid: true};
+const invalid = {valid: false, cause: 'transaction_invalid', transaction_id_fail: 'payment', message: 'invalid transaction found: payment'};
+const source  = {valid: false, cause: 'transaction_invalid', transaction_id_fail: 'source', message: 'invalid transaction found: source'};
+const peers   = n => answer => Array(n).fill(answer);
+
+function settled(t) {
+    t.mock.method(database, 'applyShards', async() => []);
+    t.mock.method(database, 'firstShards', async() => undefined);
+    t.mock.method(walletSync, 'syncTransactionSpendingOutputs', () => {});
+    t.mock.method(wallet, '_checkIfWalletUpdate', () => {});
+    t.mock.method(wallet, 'notifyTransactionChanged', () => {});
+}
+
+test('a wallet round that ends not valid writes exactly one line, with its counters and each cause; its step lines write nothing', async t => {
+    const folder      = folderOf();
+    const {consensus} = setUp(t, folder);
+    t.mock.method(consensus, '_nextConsensusRound', () => {});
+    const round = walletRound(t, consensus);
+    answers(consensus, round, [...peers(8)(invalid), source, ...peers(3)(valid)]);
+    await consensusLog.writing;
+
+    const lines = linesIn(folder);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /\[wallet-transaction-consensus-status\] payment round 0 not valid: valid 3, invalid 9, double spend 0, not found 0; 12 answered of 12 asked; invalid transaction found ×8; invalid transaction found \(source\) ×1$/);
+    assert.ok(console.log.mock.calls.length > 12);   // the step lines are still printed
+});
+
+test('a wallet payment that validates on its first try writes nothing', async t => {
+    const folder      = folderOf();
+    const {consensus} = setUp(t, folder);
+    settled(t);
+    const round = walletRound(t, consensus, {consensus_round_count: config.CONSENSUS_ROUND_VALIDATION_REQUIRED - 1, consensus_round_validation_count: config.CONSENSUS_ROUND_VALIDATION_REQUIRED - 1});
+    round.consensus_round_response = Array.from({length: round.consensus_round_count + 1}, () => ({}));
+    answers(consensus, round, peers(config.CONSENSUS_ROUND_NODE_COUNT)(valid));
+    await new Promise(resolve => setImmediate(resolve));
+    await consensusLog.writing;
+
+    assert.equal(round.active, false);   // validated
+    assert.deepEqual(linesIn(folder), []);
+});
+
+test('a wallet payment set aside that then validates writes its validated line', async t => {
+    const folder      = folderOf();
+    const {consensus} = setUp(t, folder);
+    settled(t);
+    const round = walletRound(t, consensus, {consensus_round_count: config.CONSENSUS_ROUND_VALIDATION_REQUIRED - 1, consensus_round_validation_count: config.CONSENSUS_ROUND_VALIDATION_REQUIRED - 1});
+    round.consensus_round_response = Array.from({length: round.consensus_round_count + 1}, () => ({}));
+    consensus._setAside('payment', 60 * 1000);   // an earlier try, in this run
+    answers(consensus, round, peers(config.CONSENSUS_ROUND_NODE_COUNT)(valid));
+    await new Promise(resolve => setImmediate(resolve));
+    await consensusLog.writing;
+
+    const lines = linesIn(folder);
+    assert.equal(lines.length, 2);
+    assert.match(lines[0], /set aside payment try 1 asked again in 60 s$/);
+    assert.match(lines[1], /\[wallet-transaction-consensus-status\] transaction payment validated during consensus round number \d+$/);
+});
+
+test('one failed try of one payment (three rounds, then set aside) is five lines', async t => {
+    const folder      = folderOf();
+    const {consensus} = setUp(t, folder);
+    const round       = walletRound(t, consensus);
+    for (let index = 0; index < config.CONSENSUS_ROUND_VALIDATION_MAX; index++) {
+        // peers split: neither two-thirds valid nor two-thirds invalid
+        answers(consensus, round, [...peers(7)(invalid), ...peers(5)(valid)]);
+    }
+    await consensusLog.writing;
+
+    const lines = linesIn(folder);
+    assert.equal(lines.length, config.CONSENSUS_ROUND_VALIDATION_MAX + 2);
+    assert.match(lines.at(-2), /could not validate transaction payment/);
+    assert.match(lines.at(-1), /set aside payment try 1 asked again in 60 s$/);
+    lines.forEach(line => assert.ok(!line.includes('\n')));
+    t.diagnostic(`bytes for one failed try: ${fs.statSync(path.join(folder, 'consensus.log')).size}`);
 });

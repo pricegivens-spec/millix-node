@@ -128,18 +128,60 @@ export class WalletTransactionConsensus {
         this._transactionRetryAttempt[transactionID]    = attempt;
         this._transactionRetryValidation[transactionID] = Date.now() + wait;
         this._transactionValidationRejected.add(transactionID);
-        this._say(isWallet, '[wallet-transaction-consensus-status] set aside', transactionID, 'try', attempt, 'asked again in', Math.round(wait / 1000), 's');
+        this._tell(transactionID, isWallet, '[wallet-transaction-consensus-status] set aside', transactionID, 'try', attempt, 'asked again in', Math.round(wait / 1000), 's');
     }
 
     /**
-     * prints a line about a payment, as the consensus always has, and for a
-     * payment of this wallet keeps the same line in logs/consensus.log
-     * (consensus-log.js): one call does both, so a line is never in one place
-     * and not the other
+     * prints a line, as the consensus always has, and when kept is true keeps
+     * the same line in logs/consensus.log (consensus-log.js): one call does
+     * both, so a kept line is never in one place and not the other. The log
+     * keeps only trouble: for a wallet payment a round that ends not valid
+     * (_roundNotValid), the outcomes (set aside, let back, could not validate,
+     * not validated and why, killed by the watchdog, invalidated, the failures
+     * before a round) and, to close its story, validated; for any transaction
+     * this node's non-valid answers and its rulings. Each step of a round is
+     * printed only
      */
-    _say(isWallet, ...parts) {
+    _say(kept, ...parts) {
         console.log(...parts);
-        isWallet && consensusLog.write(...parts);
+        kept && consensusLog.write(...parts);
+    }
+
+    // a line kept about a wallet payment: the payment now has a story in the log, so its validated line is kept too
+    _tell(transactionID, isWallet, ...parts) {
+        if (isWallet) {
+            this._toldOf().add(transactionID);
+        }
+        this._say(isWallet, ...parts);
+    }
+
+    // the wallet payments with a line in the log in this run (kept apart from clearState, as _answered's)
+    _toldOf() {
+        return this._told ??= new Set();
+    }
+
+    /**
+     * a wallet payment's round that ended not valid: one line with the
+     * round's counters, how many peers were asked and how many answered, and
+     * each distinct non-valid answer with its count (the transaction it names
+     * when that is not the payment itself)
+     */
+    _roundNotValid(transactionID, consensusData, counter, roundResponses) {
+        const entries  = Object.values(roundResponses);
+        const causes   = new Map();
+        for (const {response} of entries) {
+            if (!response || response.valid === true) {
+                continue;
+            }
+            const fail  = response.transaction_id_fail && response.transaction_id_fail !== transactionID ? ` (${response.transaction_id_fail})` : '';
+            const label = (response.message ? String(response.message).replace(/:\s*\S+$/, '') : response.cause) + fail;
+            causes.set(label, (causes.get(label) || 0) + 1);
+        }
+        const answered = entries.filter(entry => entry.response).length;
+        this._tell(transactionID, true, '[wallet-transaction-consensus-status]', transactionID,
+            `round ${consensusData.consensus_round_count} not valid: valid ${counter.valid}, invalid ${counter.invalid}, double spend ${counter.double_spend}, ` +
+            `not found ${counter.not_found}; ${answered} answered of ${entries.length} asked` +
+            [...causes].map(([label, count]) => `; ${label} ×${count}`).join(''));
     }
 
     _sayError(isWallet, ...parts) {
@@ -721,7 +763,7 @@ export class WalletTransactionConsensus {
                 if (deferRecovery) {
                     return Promise.reject();
                 }
-                this._say(isWallet, '[wallet-transaction-consensus-validation] transaction not found. unexpected behaviour.');
+                this._tell(transactionID, isWallet, '[wallet-transaction-consensus-validation] transaction not found. unexpected behaviour.');
                 this._setAside(transactionID, 5 * 60 * 1000);
                 return database.applyShards(shardID => {
                     const transactionRepository = database.getRepository('transaction', shardID);
@@ -787,7 +829,7 @@ export class WalletTransactionConsensus {
                     return Promise.reject();
                 }
                 if (invalidSource) {
-                    this._say(isWallet, '[wallet-transaction-consensus-status] invalid local input for', transactionID,
+                    this._tell(transactionID, isWallet, '[wallet-transaction-consensus-status] invalid local input for', transactionID,
                         invalidSource.output_transaction_id, invalidSource.output_position);
                     try {
                         await this._invalidateLoadedTransaction(transaction, invalidSource.output_transaction_id);
@@ -799,7 +841,7 @@ export class WalletTransactionConsensus {
                 }
             }
 
-            this._say(isWallet, '[wallet-transaction-consensus-status]', transactionID, ' is ready for consensus round');
+            console.log('[wallet-transaction-consensus-status]', transactionID, ' is ready for consensus round');
             let scheduledRequestPeerValidation = false;
             return new Promise(resolve => {
                 const requestPeerValidation = () => {
@@ -816,7 +858,7 @@ export class WalletTransactionConsensus {
                     const [selectedWS] = this._selectNodesForConsensusRound(1, new Set(consensusNodeIDList), transaction);
 
                     if (!selectedWS) {
-                        this._say(isWallet, '[wallet-transaction-consensus-validation] no node ready for this consensus round');
+                        console.log('[wallet-transaction-consensus-validation] no node ready for this consensus round');
                         //TODO: trigger peer rotation? check the
                         // best way to do it
                         if (!scheduledRequestPeerValidation) {
@@ -829,7 +871,7 @@ export class WalletTransactionConsensus {
                         return;
                     }
 
-                    this._say(isWallet, '[wallet-transaction-consensus-validation] new node selected for consensus ', selectedWS.nodeID);
+                    console.log('[wallet-transaction-consensus-validation] new node selected for consensus ', selectedWS.nodeID);
                     consensusData.consensus_round_response[consensusData.consensus_round_count][selectedWS.nodeID] = {
                         response : null,
                         timestamp: Date.now()
@@ -842,7 +884,7 @@ export class WalletTransactionConsensus {
                                 return;
                             }
                             if (data.type !== 'validation_start') {
-                                this._say(isWallet, '[wallet-transaction-consensus-validation] node', selectedWS.node, ' did not accept to validate the transaction', transactionID);
+                                console.log('[wallet-transaction-consensus-validation] node', selectedWS.node, ' did not accept to validate the transaction', transactionID);
                                 consensusData.consensus_round_node_discard.add(selectedWS.nodeID);
                                 if (consensusData.consensus_round_response[consensusRoundNumber]) {
                                     delete consensusData.consensus_round_response[consensusRoundNumber][selectedWS.nodeID];
@@ -851,7 +893,7 @@ export class WalletTransactionConsensus {
                                 setTimeout(() => consensusData.consensus_round_node_discard.delete(selectedWS.nodeID), 5000);
                             }
                             else {
-                                this._say(isWallet, '[wallet-transaction-consensus-validation] node', selectedWS.node, ' accepted to validate the transaction', transactionID);
+                                console.log('[wallet-transaction-consensus-validation] node', selectedWS.node, ' accepted to validate the transaction', transactionID);
                             }
                             if (data.type !== 'validation_start' || this._isNeedNodesInConsensusRound(consensusData)) {
                                 requestPeerValidation();
@@ -864,7 +906,7 @@ export class WalletTransactionConsensus {
                             // remove node from
                             // consensus round
                             if (e === 'node_connection_closed') {
-                                this._say(isWallet, '[wallet-transaction-consensus-validation] disconnecting node', selectedWS.node, ', reason:', e);
+                                console.log('[wallet-transaction-consensus-validation] disconnecting node', selectedWS.node, ', reason:', e);
                                 network.disconnectWebSocket(selectedWS);
                                 peerRotation.doPeerRotation();
                                 if (consensusData.consensus_round_response[consensusRoundNumber]) {
@@ -874,7 +916,7 @@ export class WalletTransactionConsensus {
                             else if (e === 'node_timeout') {
                                 selectedWS.consensusTimeoutCount += 1;
                                 if (selectedWS.consensusTimeoutCount >= 15) {
-                                    this._say(isWallet, '[wallet-transaction-consensus-validation] disconnecting node ', selectedWS.node, 'reason: max timeout reached');
+                                    console.log('[wallet-transaction-consensus-validation] disconnecting node ', selectedWS.node, 'reason: max timeout reached');
                                     network.disconnectWebSocket(selectedWS);
                                     peerRotation.doPeerRotation();
                                     if (consensusData.consensus_round_response[consensusRoundNumber]) {
@@ -883,7 +925,7 @@ export class WalletTransactionConsensus {
                                 }
                             }
                             else {
-                                this._say(isWallet, '[wallet-transaction-consensus-validation] unhandled error: ', e);
+                                console.log('[wallet-transaction-consensus-validation] unhandled error: ', e);
                                 if (consensusData.consensus_round_response[consensusRoundNumber]) {
                                     delete consensusData.consensus_round_response[consensusRoundNumber][selectedWS.nodeID];
                                 }
@@ -963,7 +1005,7 @@ export class WalletTransactionConsensus {
         const consensusData = this._consensusRoundState[transactionID];
         const isWallet      = !!consensusData.is_wallet_transaction;
         if (consensusData.consensus_round_count === config.CONSENSUS_ROUND_VALIDATION_MAX - 1) {
-            this._say(isWallet, '[wallet-transaction-consensus-status] could not validate transaction', transactionID, ' using ', config.CONSENSUS_ROUND_VALIDATION_MAX, 'consensus rounds');
+            this._tell(transactionID, isWallet, '[wallet-transaction-consensus-status] could not validate transaction', transactionID, ' using ', config.CONSENSUS_ROUND_VALIDATION_MAX, 'consensus rounds');
             consensusData.active = false;
             this._setAside(transactionID, 60 * 1000);
             consensusData.resolve && consensusData.resolve();
@@ -981,7 +1023,7 @@ export class WalletTransactionConsensus {
             consensusData.consensus_round_response[consensusData.consensus_round_count] = {};
             consensusData.timestamp                                                     = Date.now();
             consensusData.requestPeerValidation && consensusData.requestPeerValidation();
-            this._say(isWallet, '[wallet-transaction-consensus-status] move to next consensus number', consensusData.consensus_round_count, 'on transaction', transactionID);
+            console.log('[wallet-transaction-consensus-status] move to next consensus number', consensusData.consensus_round_count, 'on transaction', transactionID);
         }
     }
 
@@ -996,19 +1038,19 @@ export class WalletTransactionConsensus {
         ws.consensusTimeoutCount = 0;
         const currentRound       = consensusData?.consensus_round_response?.[consensusData.consensus_round_count];
         if (!consensusData?.requestPeerValidation || !consensusData.active || !currentRound) {
-            this._say(isWallet, '[wallet-transaction-consensus-validation] response discarded ', data);
+            console.log('[wallet-transaction-consensus-validation] response discarded ', data);
             return;
         }
         if (!currentRound[ws.nodeID]) {
             currentRound[ws.nodeID] = {timestamp: Date.now()};
-            this._say(isWallet, '[wallet-transaction-consensus-validation] response reused in active consensus round ', data);
+            console.log('[wallet-transaction-consensus-validation] response reused in active consensus round ', data);
         }
 
         // update time to timeout
         consensusData.timestamp = Date.now();
 
-        this._say(isWallet, '[wallet-transaction-consensus-validation] received reply for this consensus round from ', ws.node);
-        this._say(isWallet, '[wallet-transaction-consensus-validation] response', data, 'after', Date.now() - consensusData.consensus_round_response[consensusData.consensus_round_count][ws.nodeID].timestamp, 'ms');
+        console.log('[wallet-transaction-consensus-validation] received reply for this consensus round from ', ws.node);
+        console.log('[wallet-transaction-consensus-validation] response', data, 'after', Date.now() - consensusData.consensus_round_response[consensusData.consensus_round_count][ws.nodeID].timestamp, 'ms');
 
         eventBus.emit('wallet_event_log', {
             type   : 'transaction_validation_response',
@@ -1063,7 +1105,7 @@ export class WalletTransactionConsensus {
                     delete consensusData.consensus_round_response[consensusData.consensus_round_count][ws.nodeID];
                     consensusData.consensus_round_node_discard.add(ws.nodeID);
                     consensusData.requestPeerValidation && consensusData.requestPeerValidation();
-                    this._say(isWallet, '[wallet-transaction-consensus-status] consensus status ', counter, 'event:', response.cause);
+                    console.log('[wallet-transaction-consensus-status] consensus status ', counter, 'event:', response.cause);
                     return;
                 }
 
@@ -1086,21 +1128,21 @@ export class WalletTransactionConsensus {
                 consensusData.consensus_round_node_discard.add(nodeID);
                 consensusData.requestPeerValidation && consensusData.requestPeerValidation();
             });
-            this._say(isWallet, '[wallet-transaction-consensus-status] consensus status ', counter, ' event:', data.cause ?? 'transaction_valid');
+            console.log('[wallet-transaction-consensus-status] consensus status ', counter, ' event:', data.cause ?? 'transaction_valid');
             return;
         }
 
         // check consensus result
         // const responseCount = _.keys(consensusResponseData).length;
 
-        this._say(isWallet, '[wallet-transaction-consensus-status] consensus status ', counter, 'tx:', transactionID);
+        console.log('[wallet-transaction-consensus-status] consensus status ', counter, 'tx:', transactionID);
         if (responseCount < config.CONSENSUS_ROUND_NODE_COUNT) {
             return;
         }
 
         const isValid     = counter.valid >= 2 / 3 * responseCount;
         const transaction = consensusData.transaction;
-        this._say(isWallet, '[wallet-transaction-consensus-status] current consensus status', _.pick(consensusData, [
+        console.log('[wallet-transaction-consensus-status] current consensus status', _.pick(consensusData, [
             'consensus_round_validation_count',
             'consensus_round_invalid_count',
             'consensus_round_double_spend_count',
@@ -1109,47 +1151,50 @@ export class WalletTransactionConsensus {
         ]));
 
         if (!isValid) {
-            this._say(isWallet, '[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated during consensus round number', consensusData.consensus_round_count);
+            console.log('[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated during consensus round number', consensusData.consensus_round_count);
+            if (isWallet) {
+                this._roundNotValid(transactionID, consensusData, counter, consensusResponseData);
+            }
             let isDoubleSpend = counter.double_spend >= 2 / 3 * responseCount;
             let isNotFound    = counter.not_found >= 2 / 3 * responseCount;
             let isInvalid     = (counter.invalid + counter.double_spend) >= 2 / 3 * responseCount;
             if (isDoubleSpend) {
                 consensusData.consensus_round_double_spend_count++;
-                this._say(isWallet, '[wallet-transaction-consensus-status] increase number of double spend rounds to', consensusData.consensus_round_double_spend_count, 'tx:', transactionID);
+                console.log('[wallet-transaction-consensus-status] increase number of double spend rounds to', consensusData.consensus_round_double_spend_count, 'tx:', transactionID);
                 if (consensusData.consensus_round_double_spend_count >= config.CONSENSUS_ROUND_DOUBLE_SPEND_MAX) {
                     cache.removeCacheItem('validation', transactionID);
                     consensusData.active = false;
                     this._setAside(transactionID, 5 * 60 * 1000);
-                    this._say(isWallet, '[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated (due to double spend) during consensus round number', consensusData.consensus_round_count);
+                    this._tell(transactionID, isWallet, '[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated (due to double spend) during consensus round number', consensusData.consensus_round_count);
                     return this._finalizeDoubleSpend(transactionID, transaction, reportedDoubleSpendInputs)
-                               .catch(error => this._sayError(isWallet, '[wallet-transaction-consensus-status] failed to finalize double-spend transaction', transactionID, error))
+                               .catch(error => console.error('[wallet-transaction-consensus-status] failed to finalize double-spend transaction', transactionID, error))
                                .finally(() => consensusData.resolve?.());
                 }
             }
             else if (isNotFound) {
                 consensusData.consensus_round_not_found_count++;
-                this._say(isWallet, '[wallet-transaction-consensus-status] increase number of not found rounds to', consensusData.consensus_round_not_found_count, 'tx:', transactionID);
+                console.log('[wallet-transaction-consensus-status] increase number of not found rounds to', consensusData.consensus_round_not_found_count, 'tx:', transactionID);
                 if (consensusData.consensus_round_not_found_count >= config.CONSENSUS_ROUND_NOT_FOUND_MAX) {
                     cache.removeCacheItem('validation', transactionID);
                     consensusData.active = false;
-                    this._say(isWallet, '[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated (due to not found reply) during consensus round number', consensusData.consensus_round_count);
+                    this._tell(transactionID, isWallet, '[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated (due to not found reply) during consensus round number', consensusData.consensus_round_count);
                     this._setAside(transactionID, 60 * 1000);
                     return Promise.resolve().then(() => database.applyShards(shardID => {
                         const transactionRepository = database.getRepository('transaction', shardID);
                         return transactionRepository.timeoutTransaction(transactionID)
                                                     .then(() => transactionRepository.clearTransactionObjectCache(transactionID));
                     })).then(() => wallet.notifyTransactionChanged([transaction], 'transaction_validation:timeout'))
-                       .catch(error => this._say(isWallet, '[wallet-transaction-consensus-status] failed to finalize not-found transaction', transactionID, error))
+                       .catch(error => console.log('[wallet-transaction-consensus-status] failed to finalize not-found transaction', transactionID, error))
                        .finally(() => consensusData.resolve?.());
                 }
             }
             else if (isInvalid) {
                 consensusData.consensus_round_invalid_count++;
-                this._say(isWallet, '[wallet-transaction-consensus-status] increase number of invalid rounds to', consensusData.consensus_round_invalid_count, 'tx:', transactionID);
+                console.log('[wallet-transaction-consensus-status] increase number of invalid rounds to', consensusData.consensus_round_invalid_count, 'tx:', transactionID);
                 if (consensusData.consensus_round_invalid_count >= config.CONSENSUS_ROUND_DOUBLE_SPEND_MAX) {
                     cache.removeCacheItem('validation', transactionID);
                     consensusData.active = false;
-                    this._say(isWallet, '[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated (due to not invalid tx) during consensus round number', consensusData.consensus_round_count);
+                    this._tell(transactionID, isWallet, '[wallet-transaction-consensus-status] the transaction', transactionID, 'was not validated (due to not invalid tx) during consensus round number', consensusData.consensus_round_count);
                     // invalidated below only when every round was invalid; a payment the peers split on is asked again
                     this._setAside(transactionID, 5 * 60 * 1000);
                     if (consensusData.consensus_round_double_spend_count === 0
@@ -1180,9 +1225,9 @@ export class WalletTransactionConsensus {
         }
         else {
             consensusData.consensus_round_validation_count++;
-            this._say(isWallet, '[wallet-transaction-consensus-status] increase number of valid rounds to', consensusData.consensus_round_validation_count, 'tx:', transactionID);
+            console.log('[wallet-transaction-consensus-status] increase number of valid rounds to', consensusData.consensus_round_validation_count, 'tx:', transactionID);
             if (consensusData.consensus_round_validation_count >= config.CONSENSUS_ROUND_VALIDATION_REQUIRED) {
-                this._say(isWallet, '[wallet-transaction-consensus-status] transaction', transactionID, 'validated during consensus round number', consensusData.consensus_round_count);
+                this._say(isWallet && this._toldOf().has(transactionID), '[wallet-transaction-consensus-status] transaction', transactionID, 'validated during consensus round number', consensusData.consensus_round_count);
                 cache.removeCacheItem('validation', transactionID);
                 consensusData.active                    = false;
                 this._lastTransactionValidatedTimestamp = Date.now();
@@ -1199,7 +1244,7 @@ export class WalletTransactionConsensus {
                         walletSync.syncTransactionSpendingOutputs(transaction, config.MODE_NODE_SYNC_FULL);
                     }
                     else {
-                        this._say(isWallet, '[wallet-transaction-consensus-validation] unexpected null transaction object detected');
+                        console.log('[wallet-transaction-consensus-validation] unexpected null transaction object detected');
                     }
                     return database.applyShards(shardID => {
                         const transactionRepository = database.getRepository('transaction', shardID);
@@ -1359,7 +1404,7 @@ export class WalletTransactionConsensus {
 
         const isWallet = this._isWalletPayment(transactionID) || _.some([...transaction.transaction_input_list || [], ...transaction.transaction_output_list || []],
             item => item.address_key_identifier === wallet.defaultKeyIdentifier);
-        this._say(isWallet, '[wallet-transaction-consensus-status] invalidate transaction', transactionID,
+        this._tell(transactionID, isWallet, '[wallet-transaction-consensus-status] invalidate transaction', transactionID,
             this._consensusRoundState ? 'on request' : 'on request, in the database only: the consensus has not started');
         return this._invalidateLoadedTransaction(transaction);
     }
@@ -1501,7 +1546,7 @@ export class WalletTransactionConsensus {
                 for (let consensusRoundResponseData of consensusData.consensus_round_response) {
                     for (let [nodeID, consensusNodeResponseData] of Object.entries(consensusRoundResponseData)) {
                         if (!consensusNodeResponseData.response) {
-                            this._say(consensusData.is_wallet_transaction, `[wallet-transaction-consensus] ${transactionID} was not validated on node ${nodeID} after ${Math.floor((Date.now() - consensusNodeResponseData.timestamp) / 1000)} seconds`);
+                            console.log(`[wallet-transaction-consensus] ${transactionID} was not validated on node ${nodeID} after ${Math.floor((Date.now() - consensusNodeResponseData.timestamp) / 1000)} seconds`);
                         }
                     }
                 }
@@ -1519,7 +1564,7 @@ export class WalletTransactionConsensus {
         for (let [transactionID, consensusData] of Object.entries(this._consensusRoundState)) {
             if (this._validationWatchDogState[transactionID]) {
                 if ((Date.now() - this._validationWatchDogState[transactionID].timestamp) >= config.CONSENSUS_WATCHDOG_WAIT_TIME_MAX) { // max life is 1.5min
-                    this._say(consensusData.is_wallet_transaction, '[wallet-transaction-consensus-watchdog] killed by watch dog txid: ', transactionID, ' - consensus round: ', consensusData.consensus_round_count);
+                    this._tell(transactionID, consensusData.is_wallet_transaction, '[wallet-transaction-consensus-watchdog] killed by watch dog txid: ', transactionID, ' - consensus round: ', consensusData.consensus_round_count);
                     if (consensusData.is_wallet_transaction) {
                         this._setAside(transactionID, 60 * 1000);
                     }
@@ -1574,7 +1619,7 @@ export class WalletTransactionConsensus {
             if (retryAt !== undefined && retryAt <= now) {
                 this._transactionValidationRejected.delete(transactionID);
                 if (this._walletSetAside.delete(transactionID)) {
-                    this._say(true, '[wallet-transaction-consensus-status] set aside', transactionID, 'let back: its wait is over');
+                    this._tell(transactionID, true, '[wallet-transaction-consensus-status] set aside', transactionID, 'let back: its wait is over');
                 }
             }
         }
@@ -1767,7 +1812,7 @@ export class WalletTransactionConsensus {
                     transaction.transaction_date = new Date(transaction.transaction_date);
                 }
 
-                this._say(isTransactionFundingWallet, '[wallet-transaction-consensus-status] starting consensus round for ', transactionID);
+                console.log('[wallet-transaction-consensus-status] starting consensus round for ', transactionID);
                 this._transactionRetryValidation[transactionID] = Date.now() + 60 * 1000;
                 consensusData = {
                     is_wallet_transaction             : isTransactionFundingWallet,
